@@ -1,6 +1,9 @@
 import os
 import json
 import time
+import math
+import struct
+import base64
 import datetime
 import logging
 import sqlite3
@@ -9,6 +12,39 @@ import httpx
 import config
 
 logger = logging.getLogger("UniversalAgent.DB")
+
+
+def encode_embedding(vec: Optional[List[float]]) -> Optional[bytes]:
+    """Pack a float vector into little-endian float32 bytes."""
+    if not vec:
+        return None
+    return struct.pack(f"<{len(vec)}f", *(float(x) for x in vec))
+
+
+def decode_embedding(raw: Any) -> Optional[List[float]]:
+    """Unpack little-endian float32 bytes back into a float list."""
+    if not raw or not isinstance(raw, (bytes, bytearray)):
+        return None
+    if len(raw) < 4 or len(raw) % 4 != 0:
+        return None
+    dim = len(raw) // 4
+    return list(struct.unpack(f"<{dim}f", raw))
+
+
+def cosine_similarity(v1: Optional[List[float]], v2: Optional[List[float]]) -> float:
+    """Compute cosine similarity between two equal-length float vectors."""
+    if not v1 or not v2 or len(v1) != len(v2):
+        return 0.0
+    dot = 0.0
+    n1 = 0.0
+    n2 = 0.0
+    for a, b in zip(v1, v2):
+        dot += a * b
+        n1 += a * a
+        n2 += b * b
+    if n1 <= 0.0 or n2 <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(n1) * math.sqrt(n2))
 
 
 def _convert_py_to_turso_arg(val: Any) -> Dict[str, Any]:
@@ -21,6 +57,8 @@ def _convert_py_to_turso_arg(val: Any) -> Dict[str, Any]:
         return {"type": "integer", "value": str(val)}
     elif isinstance(val, float):
         return {"type": "float", "value": val}
+    elif isinstance(val, (bytes, bytearray)):
+        return {"type": "blob", "base64": base64.b64encode(bytes(val)).decode("ascii")}
     elif isinstance(val, (dict, list)):
         return {"type": "text", "value": json.dumps(val, ensure_ascii=False)}
     else:
@@ -42,6 +80,11 @@ def _convert_turso_cell_to_py(cell: Dict[str, Any]) -> Any:
     elif val_type == "text":
         return raw_val
     elif val_type == "blob":
+        b64 = cell.get("base64") or raw_val
+        if isinstance(b64, str):
+            # Turso HTTP pipeline omits trailing '=' padding on base64 strings
+            padded = b64 + "=" * (-len(b64) % 4)
+            return base64.b64decode(padded)
         return raw_val
     return raw_val
 
@@ -177,7 +220,24 @@ class DatabaseManager:
                 category TEXT DEFAULT 'general',
                 fact TEXT NOT NULL,
                 source TEXT DEFAULT 'auto_extracted',
+                embedding BLOB,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS user_impressions (
+                persona_id TEXT PRIMARY KEY,
+                core_profile TEXT DEFAULT '',
+                dynamic_impression TEXT DEFAULT '',
+                fact_counter INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS session_summaries (
+                persona_id TEXT PRIMARY KEY,
+                summary_text TEXT DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
             """,
@@ -217,11 +277,17 @@ class DatabaseManager:
             if "persona_id" not in facts_cols:
                 await self.execute("ALTER TABLE user_facts ADD COLUMN persona_id TEXT DEFAULT 'assistant';")
                 logger.info("Migrated user_facts: added persona_id column.")
+            if "embedding" not in facts_cols:
+                await self.execute("ALTER TABLE user_facts ADD COLUMN embedding BLOB;")
+                logger.info("Migrated user_facts: added embedding BLOB column.")
 
             await self.execute("CREATE INDEX IF NOT EXISTS idx_chat_sessions_persona ON chat_sessions (master_user_id, persona_id, id);")
             await self.execute("CREATE INDEX IF NOT EXISTS idx_user_facts_persona ON user_facts (master_user_id, persona_id, id);")
             await self.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status_time ON scheduled_tasks (status, trigger_time);")
             await self.execute("CREATE INDEX IF NOT EXISTS idx_tasks_persona ON scheduled_tasks (master_user_id, persona_id, status);")
+
+            # Idempotent backfill of core_profile for existing personas
+            await self._backfill_core_profiles()
         except Exception as e:
             logger.warning("Persona migration check notice: %s", e)
 
@@ -453,6 +519,221 @@ class DatabaseManager:
     async def delete_user_fact(self, fact_id: int):
         """Delete a specific fact entry."""
         await self.execute("DELETE FROM user_facts WHERE id = ?;", [fact_id])
+
+    # -------------------------------------------------------------
+    # 3-Layer Memory Helpers: Impressions, Vectors & Rolling Summary
+    # -------------------------------------------------------------
+
+    async def _backfill_core_profiles(self):
+        """Idempotently populate user_impressions.core_profile from early/imported user_facts."""
+        persona_rows = await self.execute("SELECT DISTINCT persona_id FROM user_facts;")
+        persona_ids = {r["persona_id"] for r in persona_rows if r.get("persona_id")}
+        for pid in config.PERSONAS.keys():
+            persona_ids.add(pid)
+
+        for pid in persona_ids:
+            imp = await self.get_user_impression(pid)
+            if imp and (imp.get("core_profile") or "").strip():
+                continue
+
+            # Prefer imported_* or earliest foundational profile facts
+            core_rows = await self.execute(
+                """
+                SELECT fact FROM user_facts
+                WHERE persona_id = ? AND (source LIKE 'imported_%' OR category IN ('profile', 'family', 'preference', 'relationship', 'rule'))
+                ORDER BY id ASC
+                LIMIT 12;
+                """,
+                [pid],
+            )
+            if not core_rows:
+                core_rows = await self.execute(
+                    "SELECT fact FROM user_facts WHERE persona_id = ? ORDER BY id ASC LIMIT 8;",
+                    [pid],
+                )
+            if not core_rows:
+                continue
+
+            # Condense cleanly into <= 290 chars
+            parts = []
+            total_len = 0
+            for r in core_rows:
+                txt = str(r.get("fact", "")).strip()
+                if not txt:
+                    continue
+                snippet = txt[:90] + ("…" if len(txt) > 90 else "")
+                if total_len + len(snippet) + 2 > 290:
+                    break
+                parts.append(snippet)
+                total_len += len(snippet) + 2
+
+            if parts:
+                core_text = " | ".join(parts)
+                await self.upsert_user_impression(pid, core_profile=core_text)
+                logger.info("Backfilled core_profile for persona=%s (%d chars).", pid, len(core_text))
+
+    async def get_user_impression(self, persona_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch pinned user impression row for a persona."""
+        rows = await self.execute(
+            "SELECT persona_id, core_profile, dynamic_impression, fact_counter, updated_at FROM user_impressions WHERE persona_id = ?;",
+            [persona_id],
+        )
+        return rows[0] if rows else None
+
+    async def upsert_user_impression(
+        self,
+        persona_id: str,
+        core_profile: Optional[str] = None,
+        dynamic_impression: Optional[str] = None,
+        fact_counter: Optional[int] = None,
+    ):
+        """Create or update user_impressions fields for a persona."""
+        existing = await self.get_user_impression(persona_id)
+        if not existing:
+            await self.execute(
+                """
+                INSERT INTO user_impressions (persona_id, core_profile, dynamic_impression, fact_counter)
+                VALUES (?, ?, ?, ?);
+                """,
+                [
+                    persona_id,
+                    core_profile or "",
+                    dynamic_impression or "",
+                    fact_counter if fact_counter is not None else 0,
+                ],
+            )
+            return
+
+        new_core = existing.get("core_profile", "") if core_profile is None else core_profile
+        new_dyn = existing.get("dynamic_impression", "") if dynamic_impression is None else dynamic_impression
+        new_cnt = existing.get("fact_counter", 0) if fact_counter is None else fact_counter
+        await self.execute(
+            """
+            UPDATE user_impressions
+            SET core_profile = ?, dynamic_impression = ?, fact_counter = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE persona_id = ?;
+            """,
+            [new_core, new_dyn, new_cnt, persona_id],
+        )
+
+    async def increment_fact_counter(self, persona_id: str, delta: int = 1) -> int:
+        """Increment fact_counter and return the updated value."""
+        existing = await self.get_user_impression(persona_id)
+        if not existing:
+            await self.upsert_user_impression(persona_id, fact_counter=delta)
+            return delta
+        new_val = int(existing.get("fact_counter") or 0) + delta
+        await self.execute(
+            "UPDATE user_impressions SET fact_counter = ?, updated_at = CURRENT_TIMESTAMP WHERE persona_id = ?;",
+            [new_val, persona_id],
+        )
+        return new_val
+
+    async def get_user_facts_with_embeddings(
+        self,
+        master_user_id: str,
+        persona_id: str = "assistant",
+        limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        """Fetch user_facts along with unpacked float32 embeddings."""
+        rows = await self.execute(
+            """
+            SELECT id, persona_id, category, fact, source, embedding, created_at, updated_at
+            FROM user_facts
+            WHERE master_user_id = ? AND persona_id = ?
+            ORDER BY id DESC
+            LIMIT ?;
+            """,
+            [master_user_id, persona_id, limit],
+        )
+        for r in rows:
+            r["embedding_vec"] = decode_embedding(r.get("embedding"))
+        return rows
+
+    async def save_user_fact_with_embedding(
+        self,
+        master_user_id: str,
+        persona_id: str,
+        fact: str,
+        embedding_vec: Optional[List[float]] = None,
+        category: str = "general",
+        source: str = "auto_extracted",
+    ) -> int:
+        """Insert a single fact along with its float32 BLOB vector."""
+        blob = encode_embedding(embedding_vec)
+        await self.execute(
+            """
+            INSERT INTO user_facts (master_user_id, persona_id, category, fact, source, embedding)
+            VALUES (?, ?, ?, ?, ?, ?);
+            """,
+            [master_user_id, persona_id, category, fact.strip(), source, blob],
+        )
+        res = await self.execute(
+            "SELECT id FROM user_facts WHERE master_user_id = ? AND persona_id = ? ORDER BY id DESC LIMIT 1;",
+            [master_user_id, persona_id],
+        )
+        return int(res[0]["id"]) if res else 0
+
+    async def update_user_fact_with_embedding(
+        self,
+        fact_id: int,
+        new_fact: str,
+        embedding_vec: Optional[List[float]] = None,
+    ):
+        """In-place update of a semantically merged fact, vector, and timestamp."""
+        blob = encode_embedding(embedding_vec)
+        if blob is not None:
+            await self.execute(
+                "UPDATE user_facts SET fact = ?, embedding = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
+                [new_fact.strip(), blob, fact_id],
+            )
+        else:
+            await self.execute(
+                "UPDATE user_facts SET fact = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?;",
+                [new_fact.strip(), fact_id],
+            )
+
+    async def get_facts_missing_embedding(self, limit: int = 30) -> List[Dict[str, Any]]:
+        """Fetch historical user_facts where embedding IS NULL for background backfill."""
+        return await self.execute(
+            "SELECT id, persona_id, fact FROM user_facts WHERE embedding IS NULL ORDER BY id ASC LIMIT ?;",
+            [limit],
+        )
+
+    async def update_fact_embedding(self, fact_id: int, embedding_vec: List[float]):
+        """Store backfilled float32 embedding BLOB for an existing fact."""
+        blob = encode_embedding(embedding_vec)
+        if blob is not None:
+            await self.execute("UPDATE user_facts SET embedding = ? WHERE id = ?;", [blob, fact_id])
+
+    async def get_session_summary(self, persona_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch rolling mid-term summary for a persona."""
+        rows = await self.execute(
+            "SELECT persona_id, summary_text, updated_at FROM session_summaries WHERE persona_id = ?;",
+            [persona_id],
+        )
+        return rows[0] if rows else None
+
+    async def upsert_session_summary(self, persona_id: str, summary_text: str):
+        """Overwrite rolling mid-term summary for a persona."""
+        existing = await self.get_session_summary(persona_id)
+        if existing:
+            await self.execute(
+                "UPDATE session_summaries SET summary_text = ?, updated_at = CURRENT_TIMESTAMP WHERE persona_id = ?;",
+                [summary_text.strip(), persona_id],
+            )
+        else:
+            await self.execute(
+                "INSERT INTO session_summaries (persona_id, summary_text) VALUES (?, ?);",
+                [persona_id, summary_text.strip()],
+            )
+
+    async def clear_session_summary(self, persona_id: str):
+        """Clear expired rolling summary without deleting original chat_sessions."""
+        await self.execute(
+            "UPDATE session_summaries SET summary_text = '', updated_at = CURRENT_TIMESTAMP WHERE persona_id = ?;",
+            [persona_id],
+        )
 
     async def clear_chat_history(self, master_user_id: str, persona_id: Optional[str] = None):
         """Clear short-term chat history for a specific persona or all personas."""

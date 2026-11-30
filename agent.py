@@ -9,7 +9,7 @@ import logging
 from typing import List, Dict, Any, Tuple, Optional
 import httpx
 import config
-from db import db
+from db import db, cosine_similarity
 from tts import tts_manager
 
 logger = logging.getLogger("UniversalAgent.Core")
@@ -41,6 +41,19 @@ class AgentService:
         self.google_key = config.GOOGLE_API_KEY.strip()
         self.openrouter_key = config.OPENROUTER_API_KEY.strip()
         self.openrouter_base = config.OPENROUTER_BASE_URL.rstrip("/")
+        self.last_provider_used: str = ""
+
+    @staticmethod
+    def _build_openrouter_provider_config(model_name: str) -> Optional[Dict[str, Any]]:
+        """Lock OpenRouter to the configured provider (e.g. relace) for GLM 5.3 Flash models."""
+        provider = (config.OPENROUTER_PROVIDER or "").strip()
+        if provider and "glm-5.3" in model_name.lower():
+            return {
+                "order": [provider],
+                "only": [provider],
+                "allow_fallbacks": config.OPENROUTER_ALLOW_FALLBACKS,
+            }
+        return None
 
     # -------------------------------------------------------------
     # 1. Three-tier LLM Fallback & Multimodal Vision Chain
@@ -173,7 +186,7 @@ class AgentService:
         url = f"{self.openrouter_base}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.openrouter_key}",
-            "HTTP-Referer": config.PUBLIC_BASE_URL,
+            "HTTP-Referer": f"https://huggingface.co/spaces/{config.SPACE_ID}",
             "X-Title": "UniversalAgentSpace",
             "Content-Type": "application/json",
         }
@@ -192,12 +205,20 @@ class AgentService:
             "max_tokens": max_tokens,
             "reasoning": {"effort": "low"},
         }
+        provider_cfg = self._build_openrouter_provider_config(model_name)
+        if provider_cfg:
+            payload["provider"] = provider_cfg
 
         async with httpx.AsyncClient(timeout=35.0) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise RuntimeError(f"OpenRouter HTTP {resp.status_code}: {resp.text}")
             data = resp.json()
+
+        actual_provider = data.get("provider", "")
+        if actual_provider:
+            self.last_provider_used = str(actual_provider)
+            logger.info("OpenRouter responded via provider=%s (model=%s)", actual_provider, model_name)
 
         choices = data.get("choices", [])
         if not choices:
@@ -225,7 +246,7 @@ class AgentService:
         url = f"{self.openrouter_base}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.openrouter_key}",
-            "HTTP-Referer": config.PUBLIC_BASE_URL,
+            "HTTP-Referer": f"https://huggingface.co/spaces/{config.SPACE_ID}",
             "X-Title": "UniversalAgentSpace",
             "Content-Type": "application/json",
         }
@@ -273,12 +294,20 @@ class AgentService:
             "max_tokens": max_tokens,
             "reasoning": {"effort": "low"},
         }
+        provider_cfg = self._build_openrouter_provider_config(model_name)
+        if provider_cfg:
+            payload["provider"] = provider_cfg
 
         async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code != 200:
                 raise RuntimeError(f"OpenRouter Vision HTTP {resp.status_code}: {resp.text}")
             data = resp.json()
+
+        actual_provider = data.get("provider", "")
+        if actual_provider:
+            self.last_provider_used = str(actual_provider)
+            logger.info("OpenRouter Vision responded via provider=%s (model=%s)", actual_provider, model_name)
 
         choices = data.get("choices", [])
         if not choices:
@@ -580,13 +609,126 @@ class AgentService:
         return clean_text, should_voice
 
     # -------------------------------------------------------------
-    # 3. Long-term Fact Extraction (>10 rounds)
+    # 2b. Embedding Client (OpenRouter baai/bge-m3, 1024-dim)
+    # -------------------------------------------------------------
+
+    async def get_embedding(self, text: str) -> Optional[List[float]]:
+        """
+        Compute 1024-dim float vector via OpenRouter baai/bge-m3.
+        Gracefully degrades to None on timeout or error without blocking chat.
+        """
+        clean = (text or "").strip()
+        if not clean or not self.openrouter_key:
+            return None
+
+        url = f"{self.openrouter_base}/embeddings"
+        headers = {
+            "Authorization": f"Bearer {self.openrouter_key}",
+            "HTTP-Referer": f"https://huggingface.co/spaces/{config.SPACE_ID}",
+            "X-Title": "UniversalAgentSpace",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": "baai/bge-m3",
+            "input": clean[:4000],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+                if resp.status_code != 200:
+                    logger.warning("OpenRouter Embedding HTTP %s: %s", resp.status_code, resp.text[:200])
+                    return None
+                data = resp.json()
+            items = data.get("data", [])
+            if not items or not isinstance(items[0].get("embedding"), list):
+                return None
+            return [float(x) for x in items[0]["embedding"]]
+        except Exception as e:
+            logger.warning("Embedding fetch degraded gracefully (%s): %s", type(e).__name__, e)
+            return None
+
+    async def backfill_missing_embeddings(self, batch_size: int = 25):
+        """Smoothly backfill float32 embeddings for historical user_facts where embedding IS NULL."""
+        try:
+            consecutive_failures = 0
+            while True:
+                rows = await db.get_facts_missing_embedding(limit=batch_size)
+                if not rows:
+                    break
+                logger.info("Backfilling embeddings for %d historical user_facts...", len(rows))
+                updated_in_batch = 0
+                for r in rows:
+                    vec = await self.get_embedding(r.get("fact", ""))
+                    if not vec:
+                        await asyncio.sleep(1.5)
+                        vec = await self.get_embedding(r.get("fact", ""))
+                    if vec:
+                        await db.update_fact_embedding(int(r["id"]), vec)
+                        consecutive_failures = 0
+                        updated_in_batch += 1
+                    else:
+                        consecutive_failures += 1
+                        if consecutive_failures >= 5:
+                            logger.warning("Embedding backfill paused after 5 consecutive failures.")
+                            return
+                    await asyncio.sleep(0.15)
+                if len(rows) < batch_size or updated_in_batch == 0:
+                    break
+            logger.info("Historical user_facts embedding backfill completed.")
+        except Exception as e:
+            logger.warning("Embedding backfill notice: %s", e)
+
+    async def retrieve_hybrid_facts(
+        self,
+        master_user_id: str,
+        persona_id: str,
+        query_text: str,
+        semantic_k: int = 7,
+        recent_k: int = 4,
+    ) -> List[Dict[str, Any]]:
+        """
+        Layer 2 hybrid retrieval: top 6~8 cosine-similar facts + newest 3~4 facts, deduplicated by id.
+        Falls back to latest ORDER BY id DESC if embedding fails.
+        """
+        all_facts = await db.get_user_facts_with_embeddings(master_user_id, persona_id=persona_id, limit=200)
+        if not all_facts:
+            return []
+
+        q_vec = await self.get_embedding(query_text)
+        if not q_vec:
+            return all_facts[:12]
+
+        scored = []
+        for f in all_facts:
+            f_vec = f.get("embedding_vec")
+            if f_vec:
+                sim = cosine_similarity(q_vec, f_vec)
+                scored.append((sim, f))
+
+        if not scored:
+            return all_facts[:12]
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        top_semantic = [item[1] for item in scored[:semantic_k]]
+        top_recent = all_facts[:recent_k]
+
+        merged: List[Dict[str, Any]] = []
+        seen_ids = set()
+        for f in top_semantic + top_recent:
+            fid = f.get("id")
+            if fid not in seen_ids:
+                seen_ids.add(fid)
+                merged.append(f)
+        return merged
+
+    # -------------------------------------------------------------
+    # 3. Long-term Fact Extraction, Semantic Merge & Rolling Summary
     # -------------------------------------------------------------
 
     async def extract_facts_from_overflow(self, messages: List[Dict[str, Any]]) -> List[str]:
         """
-        Distill permanent facts, preferences, habits, or personal details
-        from older conversations that slid out of the 10-round window.
+        Distill ONLY permanent, high-value objective facts from overflow messages.
+        Strictly filters out greetings, transient emotions, jokes, and prompt traits.
         """
         if not messages:
             return []
@@ -598,37 +740,188 @@ class AgentService:
         dialogue_text = "\n".join(dialogue_snippets)
 
         prompt = (
-            "你是一个长期记忆事实提炼专家。请仔细阅读以下历史对话片段，提取关于用户的长期事实、偏好、生活习惯、个人背景或重要信息。\n\n"
-            "提炼规则：\n"
-            "1. 每条事实提炼为一句话客观陈述（每行一条，以“- ”开头）。\n"
-            "2. 仅保留长期有价值的客观事实（例如：“主人是一名Python开发者”、“主人喜欢在晚上喝乌龙茶”、“主人生日是10月24日”）。\n"
-            "3. 忽略日常寒暄、临时对话、无意义的闲聊。\n"
-            "4. 如果没有任何值得沉淀的长期事实，请仅回复：NONE\n\n"
+            "你是一个严谨的长期记忆事实提炼专家。请仔细阅读以下历史对话片段，仅提取真正具备长期参考价值的客观信息。\n\n"
+            "严格提炼规则：\n"
+            "1. 仅允许提取：用户的客观背景（学历/职业/所在城市/签证/纪念日等）、稳定长期偏好、真实人际关系以及重大生活近况。\n"
+            "2. 严禁提取以下内容：\n"
+            "   - 纯粹的日常寒暄（如早安、晚安、在吗）\n"
+            "   - 瞬时情绪发泄（如“好累”“好烦”“困死了”“气死了”）\n"
+            "   - 明显的玩笑、戏言、反话或假设性讨论\n"
+            "   - System Prompt 中已经写明的机器人固有设定或双方称呼规则\n"
+            "3. 每条事实提炼为一句简明客观陈述（每行一条，以“- ”开头）。\n"
+            "4. 若本批对话中没有任何值得长期沉淀的信息，请只回复：NONE\n\n"
             f"【历史对话片段】：\n{dialogue_text}"
         )
 
         try:
-            # Use Tier 1 or Tier 2 to distill facts
             distill_result, _, _ = await self.generate_response_with_fallback(
-                system_prompt="你是一个专业的事实提取智能助手，必须严格按格式输出事实列表或NONE。",
+                system_prompt="你是一个严格的事实提取助手，只提取长期客观事实，无有效信息时仅输出 NONE。",
                 messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
             )
             distill_result = distill_result.strip()
-            if not distill_result or "NONE" in distill_result.upper():
+            if not distill_result or distill_result.upper() == "NONE" or distill_result.upper().startswith("NONE\n"):
                 return []
 
             facts = []
             for line in distill_result.split("\n"):
                 line = line.strip().lstrip("-*• 123456789.").strip()
-                if line and len(line) >= 4 and "NONE" not in line.upper():
+                if line and len(line) >= 4 and line.upper() != "NONE":
                     facts.append(line)
             return facts
         except Exception as e:
             logger.warning("Fact extraction failed: %s", e)
             return []
 
+    async def _merge_two_facts(self, old_fact: str, new_fact: str) -> str:
+        """Ask GLM 5.3 Flash to merge an existing fact and a new similar/updated fact."""
+        prompt = (
+            "请将以下“旧事实”与“新事实”合并成一条最新、最准确、不重复的一句话客观陈述。\n"
+            "如果两者反映的是状态变更（如搬家、换工作、签证剩余时间变化、待办已完成），请以“新事实”的最新状态为准覆盖旧状态；"
+            "如果是补充细节，请自然融合成一句精炼的话。仅输出合并后的一句话，不要有多余解释。\n\n"
+            f"旧事实：{old_fact}\n"
+            f"新事实：{new_fact}"
+        )
+        try:
+            merged, _, _ = await self.generate_response_with_fallback(
+                system_prompt="你是记忆合并助手，只输出合并后的单句事实。",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+            )
+            cleaned = merged.strip().lstrip("-*• ").strip()
+            return cleaned if cleaned else new_fact
+        except Exception as e:
+            logger.warning("Fact merge fallback to new fact: %s", e)
+            return new_fact
+
+    async def _refresh_dynamic_impression(self, persona_id: str, old_impression: str, recent_facts: List[Dict[str, Any]]):
+        """Rewrite <= 200-char dynamic_impression for this persona and reset fact_counter."""
+        facts_text = "\n".join(f"- {f['fact']}" for f in recent_facts[:10] if f.get("fact"))
+        prompt = (
+            "请站在当前智能体角色的视角，结合“旧印象”与“最近新增/更新的10条事实”，重写一段不超过 200 字的【动态活印象】。\n"
+            "内容包含：用户性格侧写、近期生活状态与忙闲压力、当前双方关系温度。\n"
+            "要求：自然凝练、不超过200字、不要分点列表，直接输出一段话。\n\n"
+            f"旧动态印象：{old_impression or '（暂无）'}\n"
+            f"最近事实：\n{facts_text}"
+        )
+        try:
+            new_imp, _, _ = await self.generate_response_with_fallback(
+                system_prompt="你是角色记忆整理助手，输出不超过200字的连贯自然段。",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.5,
+            )
+            clean_imp = new_imp.strip()[:220]
+            if clean_imp:
+                await db.upsert_user_impression(persona_id, dynamic_impression=clean_imp, fact_counter=0)
+                logger.info("Refreshed dynamic_impression for persona=%s (%d chars).", persona_id, len(clean_imp))
+        except Exception as e:
+            logger.warning("Dynamic impression refresh notice: %s", e)
+
+    async def _process_overflow_facts_and_impressions(
+        self,
+        master_user_id: str,
+        persona_id: str,
+        overflow_msgs: List[Dict[str, Any]],
+    ):
+        """Task A: Distill long-term facts, deduplicate/merge via bge-m3 cosine >= 0.82, and refresh impressions."""
+        extracted_facts = await self.extract_facts_from_overflow(overflow_msgs)
+        if not extracted_facts:
+            return
+
+        existing_facts = await db.get_user_facts_with_embeddings(master_user_id, persona_id=persona_id, limit=200)
+        existing_lower = {f["fact"].strip().lower() for f in existing_facts}
+        changed_count = 0
+
+        for new_fact in extracted_facts:
+            new_vec = await self.get_embedding(new_fact)
+            best_match = None
+            best_sim = 0.0
+
+            if new_vec:
+                for ef in existing_facts:
+                    ef_vec = ef.get("embedding_vec")
+                    if ef_vec:
+                        sim = cosine_similarity(new_vec, ef_vec)
+                        if sim > best_sim:
+                            best_sim = sim
+                            best_match = ef
+
+            if best_match and best_sim >= 0.82:
+                merged_text = await self._merge_two_facts(best_match["fact"], new_fact)
+                merged_vec = (await self.get_embedding(merged_text)) or new_vec
+                await db.update_user_fact_with_embedding(int(best_match["id"]), merged_text, merged_vec)
+                best_match["fact"] = merged_text
+                best_match["embedding_vec"] = merged_vec
+                changed_count += 1
+                logger.info("Merged similar fact [id=%s, sim=%.3f, persona=%s]: %s", best_match["id"], best_sim, persona_id, merged_text)
+            else:
+                if new_fact.strip().lower() in existing_lower:
+                    continue
+                new_id = await db.save_user_fact_with_embedding(
+                    master_user_id=master_user_id,
+                    persona_id=persona_id,
+                    fact=new_fact,
+                    embedding_vec=new_vec,
+                    category="general",
+                    source="auto_extracted",
+                )
+                existing_lower.add(new_fact.strip().lower())
+                existing_facts.insert(0, {"id": new_id, "fact": new_fact, "embedding_vec": new_vec})
+                changed_count += 1
+
+        if changed_count > 0:
+            new_counter = await db.increment_fact_counter(persona_id, delta=changed_count)
+            if new_counter >= 10:
+                imp = await db.get_user_impression(persona_id)
+                old_dyn = imp.get("dynamic_impression", "") if imp else ""
+                await self._refresh_dynamic_impression(persona_id, old_dyn, existing_facts[:10])
+
+    async def _update_rolling_session_summary(self, persona_id: str, overflow_msgs: List[Dict[str, Any]]):
+        """Task B: Indepently weave expired sliding-window messages into a 150~200 char rolling summary."""
+        old_row = await db.get_session_summary(persona_id)
+        old_summary = ""
+        if old_row and (old_row.get("summary_text") or "").strip():
+            if not self._is_timestamp_expired(old_row.get("updated_at"), hours=12):
+                old_summary = old_row["summary_text"].strip()
+
+        dialogue_text = "\n".join(
+            f"{'用户' if m.get('role') == 'user' else 'AI'}: {m.get('content', '')}"
+            for m in overflow_msgs
+        )
+        prompt = (
+            "请将【旧过渡摘要】与【刚滑出窗口的对话记录】揉合覆盖，重写为一段 **150~200 字以内** 的最新中期过渡摘要。\n"
+            "要求：保留正在进行的话题脉络、约定事项与当前情绪基调，防止话题断片；绝不要分点列表，直接输出一段精炼摘要。\n\n"
+            f"旧过渡摘要：{old_summary or '（无）'}\n\n"
+            f"刚滑出的对话：\n{dialogue_text}"
+        )
+        try:
+            summary_res, _, _ = await self.generate_response_with_fallback(
+                system_prompt="你是对话上下文衔接摘要助手，输出严格控制在150~200字以内。",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+            )
+            clean_summary = summary_res.strip()[:220]
+            if clean_summary:
+                await db.upsert_session_summary(persona_id, clean_summary)
+                logger.info("Updated rolling session_summary for persona=%s (%d chars).", persona_id, len(clean_summary))
+        except Exception as e:
+            logger.warning("Rolling session summary update notice: %s", e)
+
+    @staticmethod
+    def _is_timestamp_expired(ts_utc_str: Optional[str], hours: int = 12) -> bool:
+        """Check whether a UTC SQLite timestamp string is older than `hours` hours."""
+        if not ts_utc_str:
+            return True
+        try:
+            clean = str(ts_utc_str).strip().replace("T", " ")[:19]
+            dt_utc = datetime.datetime.strptime(clean, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+            age_sec = (datetime.datetime.now(datetime.timezone.utc) - dt_utc).total_seconds()
+            return age_sec > (hours * 3600)
+        except Exception:
+            return True
+
     async def run_background_fact_extraction(self, master_user_id: str, persona_id: str = "assistant"):
-        """Asynchronous background worker to process overflow messages strictly for this persona."""
+        """Run overflow fact extraction/merging and independent rolling summary in parallel."""
         try:
             overflow_msgs = await db.get_unextracted_overflow_messages(
                 master_user_id,
@@ -638,53 +931,97 @@ class AgentService:
             if len(overflow_msgs) < 2:
                 return
 
-            logger.info("Found %d overflow messages to distill into long-term facts for user: %s (persona: %s)", len(overflow_msgs), master_user_id, persona_id)
-            extracted_facts = await self.extract_facts_from_overflow(overflow_msgs)
-            if extracted_facts:
-                await db.save_user_facts(master_user_id, extracted_facts, category="general", persona_id=persona_id)
-                logger.info("Distilled and saved %d new long-term facts for %s: %s", len(extracted_facts), persona_id, extracted_facts)
+            logger.info("Processing %d overflow messages (facts + rolling summary) for persona=%s", len(overflow_msgs), persona_id)
+            results = await asyncio.gather(
+                self._process_overflow_facts_and_impressions(master_user_id, persona_id, overflow_msgs),
+                self._update_rolling_session_summary(persona_id, overflow_msgs),
+                return_exceptions=True,
+            )
+            for idx, r in enumerate(results):
+                if isinstance(r, Exception):
+                    logger.warning("Overflow sub-task %d notice for persona=%s: %s", idx, persona_id, r)
 
-            # Mark processed
             msg_ids = [m["id"] for m in overflow_msgs]
             await db.mark_messages_extracted(msg_ids)
         except Exception as e:
-            logger.error("Error in background fact extraction: %s", e)
+            logger.error("Error in background overflow processing: %s", e)
 
     # -------------------------------------------------------------
     # 4. System Prompt Assembly with Dynamic Facts
     # -------------------------------------------------------------
+
+    @staticmethod
+    def _format_time_elapsed_hint(last_created_at_utc: Optional[str]) -> str:
+        """Compute a concise, natural time-lapse hint from the previous turn's UTC timestamp."""
+        if not last_created_at_utc:
+            return "（当前尚未记录更早的跨轮互动时间）"
+        try:
+            clean_ts = str(last_created_at_utc).strip().replace("T", " ")[:19]
+            prev_utc = datetime.datetime.strptime(clean_ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            delta_sec = max(0, int((now_utc - prev_utc).total_seconds()))
+            prev_local = prev_utc.astimezone(config.APP_TZ)
+
+            if delta_sec < 600:
+                return "（正在连续对话中，距上一条消息仅数秒至数分钟）"
+            if delta_sec < 3600:
+                return f"（距你与主人上一条互动已过去：约 {delta_sec // 60} 分钟；请自然承接，勿生硬报数）"
+            if delta_sec < 86400:
+                hrs = delta_sec // 3600
+                mins = (delta_sec % 3600) // 60
+                return f"（上次互动时间：{prev_local.strftime('%m-%d %H:%M')}，距今已过去约 {hrs} 小时 {mins} 分钟；仅自然感知时间流逝，勿生硬报数）"
+            days = delta_sec // 86400
+            hrs = (delta_sec % 86400) // 3600
+            return f"（上次互动时间：{prev_local.strftime('%Y-%m-%d %H:%M')}，距今已过去 {days} 天 {hrs} 小时；仅自然感知久别重逢，勿生硬报数）"
+        except Exception:
+            return ""
 
     def build_system_prompt_with_facts(
         self,
         base_prompt: str,
         facts: List[Dict[str, Any]],
         persona_id: str = "assistant",
+        last_interaction_at: Optional[str] = None,
+        impression: Optional[Dict[str, Any]] = None,
     ) -> str:
         """
-        Dynamically injects real-world time, long-term facts, scheduled task rules,
-        and emotion trigger rules into system prompt.
+        Assemble 3-layer System Prompt:
+        - Base persona + Tokyo time & time-lapse awareness
+        - Layer 1: Pinned user impressions (core_profile + dynamic_impression)
+        - Layer 2: Hybrid-retrieved long-term facts (semantic + newest, no 25-cap)
         """
         prompt_parts = [base_prompt.strip()]
 
-        # 1. Real-world Local Time Injection (UTC+9 Tokyo)
+        # 0. Real-world Local Time Injection (UTC+9 Tokyo) + Per-persona Time-Lapse Hint
         local_now = config.get_local_now()
         now_str = local_now.strftime("%Y-%m-%d %H:%M:%S")
         weekday_map = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
         weekday_str = weekday_map[local_now.weekday()]
+        elapsed_hint = self._format_time_elapsed_hint(last_interaction_at) if last_interaction_at is not None else ""
+        elapsed_line = f"\n{elapsed_hint}" if elapsed_hint else ""
         time_section = (
             f"\n\n【现实世界当前基准时间（日本东京时间 UTC+{config.APP_TIMEZONE_OFFSET_HOURS}）】：\n"
-            f"{now_str} ({weekday_str})\n"
+            f"{now_str} ({weekday_str}){elapsed_line}\n"
             f"当主人提及“明天”、“后天”、“早上X点”、“X分钟后”等时间意图时，必须基于此基准时间进行精确换算。"
         )
         prompt_parts.append(time_section)
 
-        # 2. Inject long-term facts (isolated to this persona)
+        # Layer 1: Pinned User Impressions (Core Profile + Dynamic Impression)
+        if impression:
+            core_prof = (impression.get("core_profile") or "").strip()
+            dyn_imp = (impression.get("dynamic_impression") or "").strip()
+            if core_prof:
+                prompt_parts.append(f"\n\n【置顶核心档案（永久底线记忆）】：\n{core_prof}")
+            if dyn_imp:
+                prompt_parts.append(f"\n\n【当前动态活印象与关系温度】：\n{dyn_imp}")
+
+        # Layer 2: Hybrid-Retrieved Long-Term Facts (Vector Semantic + Recent)
         if facts:
             fact_lines = [f"- {f['fact']}" for f in facts if f.get("fact")]
             if fact_lines:
                 facts_section = (
-                    "\n\n【已沉淀的主人长期记忆与生活偏好（请自然融入日常对话，不要生硬背诵）】：\n"
-                    + "\n".join(fact_lines[:25])
+                    "\n\n【关联检索与近期长期记忆（请自然融入日常对话，不要生硬背诵）】：\n"
+                    + "\n".join(fact_lines)
                 )
                 prompt_parts.append(facts_section)
 
@@ -780,25 +1117,54 @@ class AgentService:
             persona_id=persona_id,
         )
 
-        # 3. Retrieve long-term facts strictly isolated to this persona
-        facts = await db.get_user_facts(master_user_id, persona_id=persona_id, limit=30)
+        # 3. Layer 1 + Layer 2: Pinned impressions & hybrid vector/recent long-term facts
+        impression = await db.get_user_impression(persona_id)
+        facts = await self.retrieve_hybrid_facts(
+            master_user_id,
+            persona_id=persona_id,
+            query_text=stored_content,
+            semantic_k=7,
+            recent_k=4,
+        )
 
-        # 4. Retrieve exact 10-round sliding window strictly isolated to this persona
+        # 4. Layer 3: Rolling mid-term summary (valid <= 12h) + 20-message sliding window
         history = await db.get_sliding_window_history(
             master_user_id,
             rounds=config.MAX_SLIDING_WINDOW_ROUNDS,
             persona_id=persona_id,
         )
+        prev_interaction_ts = history[-2].get("created_at") if len(history) >= 2 else ""
 
-        # 5. Build dynamic system prompt with persona-specific prompt and facts
+        messages_for_llm = list(history)
+        summary_row = await db.get_session_summary(persona_id)
+        if summary_row and (summary_row.get("summary_text") or "").strip():
+            if self._is_timestamp_expired(summary_row.get("updated_at"), hours=12):
+                # Clear expired mid-term summary only; never touch raw chat_sessions
+                await db.clear_session_summary(persona_id)
+            else:
+                messages_for_llm.insert(
+                    0,
+                    {
+                        "role": "system",
+                        "content": f"【近期对话过渡摘要（12小时内有效上下文缓冲）】：\n{summary_row['summary_text'].strip()}",
+                    },
+                )
+
+        # 5. Build 3-layer dynamic system prompt
         base_prompt = config.get_system_prompt(persona_id=persona_id)
-        final_system_prompt = self.build_system_prompt_with_facts(base_prompt, facts, persona_id=persona_id)
+        final_system_prompt = self.build_system_prompt_with_facts(
+            base_prompt,
+            facts,
+            persona_id=persona_id,
+            last_interaction_at=prev_interaction_ts,
+            impression=impression,
+        )
 
         # 6. Call LLM chain (with Multimodal Vision routing if images present)
         effective_temp = temperature if temperature is not None else config.PERSONAS.get(persona_id, {}).get("temperature", config.MODEL_TEMPERATURE)
         raw_reply, model_tier, fallback_errors = await self.generate_response_with_fallback(
             system_prompt=final_system_prompt,
-            messages=history,
+            messages=messages_for_llm,
             image_urls=final_images if final_images else None,
             force_tier=force_tier,
             temperature=effective_temp,
@@ -899,12 +1265,14 @@ class AgentService:
             "reply_text": clean_reply,
             "send_voice": should_send_voice,
             "model_tier": model_tier,
+            "provider_used": self.last_provider_used,
             "fallback_errors": fallback_errors,
             "tts_result": tts_result,
             "facts_injected_count": len(facts),
             "history_window_size": len(history),
             "images_processed": len(final_images),
             "scheduled_task_created": scheduled_task_info,
+            "time_elapsed_hint": self._format_time_elapsed_hint(prev_interaction_ts),
         }
 
 

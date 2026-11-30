@@ -54,6 +54,10 @@ OPENROUTER_BASE_URL = os.getenv(
     "https://openrouter.ai/api/v1"
 )
 
+# OpenRouter Provider Routing Lock (Prevent provider jumping on GLM 5.3 Flash)
+OPENROUTER_PROVIDER = os.getenv("OPENROUTER_PROVIDER", "relace")
+OPENROUTER_ALLOW_FALLBACKS = os.getenv("OPENROUTER_ALLOW_FALLBACKS", "false").lower() in ("true", "1")
+
 # Three-tier Fallback Models
 # Tier 1: GLM 5.3 Flash via OpenRouter (Highest Priority - Ultra-fast & native multimodal)
 TIER1_MODEL = os.getenv("TIER1_MODEL", "z-ai/glm-5.3-flash")

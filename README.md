@@ -1,6 +1,6 @@
 # Universal Multi-Bot Agent Space
 
-> **[English](./README.md)** | **[简体中文教程](./README_ZH.md)**
+> **[English](./README.md)** | **[简体中文教程](./README_ZH.md)** | **[Changelog](./CHANGELOG.md)**
 
 A lightweight, pure-CPU, multi-persona AI Agent hub built with **FastAPI + Gradio + Turso Cloud SQLite**.  
 Run **multiple independent QQ Bots / Web / WeChat AI agents** inside a **single container**, with **strictly isolated short-term memory, long-term memory, and autonomous scheduled tasks**.
@@ -12,11 +12,12 @@ Run **multiple independent QQ Bots / Web / WeChat AI agents** inside a **single 
 1. **True Multi-Bot & Multi-Persona Isolation (`persona_id` Partitioning)**
    - Bind multiple QQ Bot accounts (`AppID` + `AppSecret`) inside one container via dedicated routes (`/webhook/qq/assistant`, `/webhook/qq/companion`, etc.) or automatic `X-Bot-Appid` routing (`/webhook/qq`).
    - Every bot is completely isolated across all database tables (`chat_sessions`, `user_facts`, `scheduled_tasks`) using `persona_id`. Zero cross-talk between bots.
-2. **Two-Layer Memory Architecture**
-   - **Short-Term Memory**: Exact 10-round (20-message) chronological sliding window per persona.
-   - **Long-Term Memory**: Overflow messages beyond 10 rounds are automatically distilled in the background into `user_facts`, then dynamically injected into each persona's system prompt.
-3. **3-Tier LLM Fallback & Native Multimodal Vision**
-   - **Tier 1 (Primary)**: OpenRouter (`z-ai/glm-5.3-flash`, supports native text + vision)
+2. **Three-Layer Memory Architecture**
+   - **Layer 1 (Pinned User Impressions)**: `user_impressions` stores an immutable `core_profile` (birthdays, core preferences, hard boundaries) and a `dynamic_impression` that automatically refreshes every 10 fact updates.
+   - **Layer 2 (Vectorized Long-Term Memory + Semantic Merge)**: Uses `baai/bge-m3` (1024-dim float32 `BLOB` embeddings) for hybrid retrieval (top cosine-similar facts + newest facts) and automatically merges/overwrites semantically similar facts (`>= 0.82`) in place.
+   - **Layer 3 (Rolling Mid-Term Summary + 20-Message Sliding Window)**: `session_summaries` maintains a 150–200 char rolling transition summary of overflow messages (auto-expiring after 12 hours), paired with a 10-round (20-message) chronological sliding window and non-intrusive time-lapse awareness.
+3. **3-Tier LLM Fallback, Provider Lock & Native Multimodal Vision**
+   - **Tier 1 (Primary)**: OpenRouter (`z-ai/glm-5.3-flash`, supports native text + vision, with configurable provider pinning via `OPENROUTER_PROVIDER` & `OPENROUTER_ALLOW_FALLBACKS`)
    - **Tier 2 (Backup)**: NVIDIA NIM (`deepseek-ai/deepseek-v4.1-flash`)
    - **Tier 3 (Recovery)**: OpenRouter fallback + optional Google Gemini Vision fallback
    - Per-persona `temperature` tuning + automatic `<think>...</think>` tag stripping.

@@ -1,6 +1,6 @@
 # Universal Multi-Bot Agent Space（通用多 Bot 智能体中转空间）
 
-> **[English](./README.md)** | **[简体中文教程](./README_ZH.md)**
+> **[English](./README.md)** | **[简体中文教程](./README_ZH.md)** | **[更新日志 (Changelog)](./CHANGELOG.md)**
 
 基于 **FastAPI + Gradio + Turso Cloud SQLite** 构建的轻量级、纯 CPU、多机器人多性格 AI 智能体运行平台。  
 支持在**单一容器**内同时运行多个完全独立的 QQ 机器人 / 微信 / Web Agent，实现**短期对话、长期事实记忆与自主定时任务 100% 物理隔离**。
@@ -12,11 +12,12 @@
 1. **真正的多 Bot 与多人格物理隔离（`persona_id` 分区）**
    - 可在同一服务内绑定多个 QQ 官方机器人（独立 `AppID` + `AppSecret`），通过独立路由（`/webhook/qq/assistant`、`/webhook/qq/companion`）或请求头 `X-Bot-Appid` 自动分流（`/webhook/qq`）。
    - 每个机器人的短期对话（`chat_sessions`）、长期记忆（`user_facts`）与定时任务（`scheduled_tasks`）均按 `persona_id` 严格隔离，绝不串聊、绝不记忆混淆。
-2. **双层记忆架构**
-   - **短期记忆**：严格截取当前人格最近 **10 轮（20 条）** 对话窗口，杜绝 Token 膨胀。
-   - **长期记忆**：滑出 10 轮窗口的老对话由后台轻量模型自动提炼为长期事实存入 Turso 云端数据库，并在后续对话动态拼入提示词。
-3. **三级大模型容灾链与原生多模态识图**
-   - **Tier 1（首选）**：OpenRouter（`z-ai/glm-5.3-flash`，原生文本 + 图片视觉理解）
+2. **三层记忆架构**
+   - **第一层（置顶用户印象 `user_impressions`）**：包含永久置顶的 `core_profile`（核心死档案）与每累计 10 次事实更新自动重写润色的 `dynamic_impression`（动态活印象）。
+   - **第二层（向量化长期记忆 + 语义合并 `user_facts`）**：基于 `baai/bge-m3`（1024 维 float32 `BLOB`）实现语义余弦检索 + 最新时间线混合召回，并在写入时对相似度 `>= 0.82` 的旧事实自动合并覆盖。
+   - **第三层（中期滚动摘要 + 20 条滑动窗口 `session_summaries`）**：将滑出 10 轮窗口的对话实时压缩为 150~200 字滚动摘要（超过 12 小时自动翻篇失效），配合最近 20 条原文窗口与无感时间流逝感知，兼顾连贯性与低 Token 消耗。
+3. **三级大模型容灾链、供应商锁定与原生多模态识图**
+   - **Tier 1（首选）**：OpenRouter（`z-ai/glm-5.3-flash`，原生文本 + 图片视觉理解，支持通过 `OPENROUTER_PROVIDER` 与 `OPENROUTER_ALLOW_FALLBACKS` 锁定推理供应商）
    - **Tier 2（备选）**：NVIDIA NIM（`deepseek-ai/deepseek-v4.1-flash`）
    - **Tier 3（兜底）**：OpenRouter 兜底 + 可选 Google Gemini 视觉兜底
    - 支持分人格独立 `temperature` 配置，并自动清理模型 `<think>` 思考过程标签。

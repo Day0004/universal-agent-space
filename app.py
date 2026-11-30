@@ -84,10 +84,13 @@ async def execute_single_scheduled_task(task: Dict[str, Any]):
 
     logger.info("Executing scheduled task [id=%d, persona=%s, type=%s]: %s", task_id, persona_id, task_type, task_name)
     try:
-        # 1. Fetch persona's dedicated system prompt & facts
+        # 1. Fetch persona's dedicated system prompt, pinned impression & hybrid facts
         base_prompt = config.get_system_prompt(persona_id=persona_id)
-        facts = await db.get_user_facts(master_user_id, persona_id=persona_id, limit=20)
-        sys_prompt = agent_service.build_system_prompt_with_facts(base_prompt, facts, persona_id=persona_id)
+        impression = await db.get_user_impression(persona_id)
+        facts = await agent_service.retrieve_hybrid_facts(master_user_id, persona_id=persona_id, query_text=task_name)
+        sys_prompt = agent_service.build_system_prompt_with_facts(
+            base_prompt, facts, persona_id=persona_id, impression=impression
+        )
 
         # 2. Build task execution instruction
         if task_type == "search_digest":
@@ -189,6 +192,7 @@ async def lifespan(app: FastAPI):
     try:
         await db.init_db()
         logger.info("Turso Cloud SQLite verified.")
+        asyncio.create_task(agent_service.backfill_missing_embeddings())
     except Exception as e:
         logger.error("Database initialization warning: %s", e)
 
@@ -269,6 +273,7 @@ async def health_check():
                 "tier1": config.TIER1_MODEL,
                 "tier2": config.TIER2_MODEL,
                 "tier3": config.TIER3_MODEL,
+                "provider_lock": f"{config.OPENROUTER_PROVIDER} (allow_fallbacks={config.OPENROUTER_ALLOW_FALLBACKS})",
             },
             "temperature": config.MODEL_TEMPERATURE,
             "vision": {
